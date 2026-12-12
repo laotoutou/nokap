@@ -256,7 +256,8 @@ class SyncCDP:
         if self._loop is None or self._loop.is_closed():
             raise RuntimeError("Background event loop is not running")
         future = asyncio.run_coroutine_threadsafe(coro, self._loop)
-        return future.result(timeout=(timeout or self._timeout) + 5)
+        deadline = self._timeout if timeout is None else timeout
+        return future.result(timeout=deadline + 5)
 
     def connect(self) -> None:
         """Connect to the Chrome DevTools WebSocket."""

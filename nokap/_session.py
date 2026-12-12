@@ -146,26 +146,29 @@ class Session:
         PageLoadTimeout
             If the page doesn't get there in time.
         """
+        display_url = "data:<inline HTML>" if url.startswith("data:") else url
         deadline = time.monotonic() + timeout
         self.monitor.navigating(url)
         try:
             # Chrome replies once the response has arrived, which can be slow
             result = self._send("Page.navigate", {"url": url}, timeout=timeout)
         except COMMAND_TIMEOUTS:
-            raise PageLoadTimeout(url, timeout) from None
+            raise PageLoadTimeout(display_url, timeout) from None
         if "errorText" in result:
-            raise NavigationError(url, result["errorText"])
+            raise NavigationError(display_url, result["errorText"])
         loader_id = result.get("loaderId", "")
 
         if wait_until == "domcontentloaded":
             if not self.monitor.wait_lifecycle(loader_id, "DOMContentLoaded", deadline):
-                raise PageLoadTimeout(url, timeout, "the DOMContentLoaded event")
+                raise PageLoadTimeout(
+                    display_url, timeout, "the DOMContentLoaded event"
+                )
             return
         if not self.monitor.wait_lifecycle(loader_id, "load", deadline):
-            raise PageLoadTimeout(url, timeout)
+            raise PageLoadTimeout(display_url, timeout)
         if wait_until == "networkidle" and not self.monitor.wait_network_idle(deadline):
             raise PageLoadTimeout(
-                url, timeout, _idle_condition(self.monitor.open_requests())
+                display_url, timeout, _idle_condition(self.monitor.open_requests())
             )
 
     def serve_html(self, url: str, html: str) -> None:

@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import atexit
-import base64
 import inspect
 import logging
+import socket
+import ssl
 import tempfile
 import time
 from collections.abc import Generator
@@ -14,16 +15,25 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from websockets.exceptions import InvalidStatus
+
 from ._browser import Chrome
 from ._capture import Capture, measure, resolve_format
 from ._cdp import SyncCDP
-from ._errors import ChromeStartError, ConnectionError_
+from ._diagnostics import Diagnostic
+from ._errors import (
+    CaptureProblemError,
+    ChromeStartError,
+    ConnectionError_,
+    PageLoadTimeout,
+)
 from ._pdf import capture_element_pdf, capture_pdf
 from ._pipe import SyncPipeCDP
-from ._screenshot import capture_screenshot
+from ._screenshot import capture_screenshot, check_blank
 from ._session import Session
-from ._types import CaptureFormat, PaperSize
+from ._types import CaptureFormat, PaperSize, WaitUntil
 from ._utils import file_url, is_url
+from ._wait import check_wait_options, settle, wait_for_conditions
 
 __all__ = [
     "Renderer",
@@ -44,7 +54,8 @@ class Renderer:
     `transport` overrides NOKAP_TRANSPORT. Environment settings are read at
     construction. Pipes are the default on macOS/Linux; Windows uses WebSockets.
 
-    Set `cdp_url` to a browser-level `ws://` or `wss://` endpoint to borrow an
+    Set `cdp_url` to a browser-level `ws://` or `wss://` endpoint (the
+    `webSocketDebuggerUrl` from the browser's `/json/version`) to borrow an
     existing Chromium browser. Launch options do not apply. Each capture uses a
     temporary browser context. Closing disconnects without shutting down Chrome.
 
@@ -106,13 +117,21 @@ class Renderer:
 
     def _connect_remote(self, cdp_url: str, timeout: float) -> None:
         """Open a borrowed socket without logging its potentially signed URI."""
+        invalid = "cdp_url must be a browser-level ws:// or wss:// URL"
         try:
             parsed = urlsplit(cdp_url)
-            valid = parsed.scheme in ("ws", "wss") and parsed.hostname
+            port = parsed.port
         except ValueError:
-            valid = False
-        if not valid:
-            raise ValueError("cdp_url must be a browser-level ws:// or wss:// URL")
+            raise ValueError(invalid) from None
+        if parsed.scheme not in ("ws", "wss") or not parsed.hostname:
+            raise ValueError(invalid)
+        # For messages: the path, query and user info may hold a secret
+        location = parsed.hostname if port is None else f"{parsed.hostname}:{port}"
+        if "/devtools/page/" in parsed.path:
+            raise ValueError(
+                "cdp_url is the endpoint of a page, not the browser. Use the "
+                "browser's, the webSocketDebuggerUrl from /json/version."
+            )
 
         # WebSocket debug logs include the HTTP upgrade path and query string.
         logger = logging.Logger("nokap.remote_cdp", logging.CRITICAL + 1)
@@ -120,8 +139,11 @@ class Renderer:
         self._resources.callback(self._cdp.close)
         try:
             self._cdp.connect()
-        except Exception:
-            raise ConnectionError_("Could not connect to the remote browser") from None
+        except Exception as error:
+            reason = _connection_problem(error, timeout)
+            raise ConnectionError_(
+                f"Could not connect to the remote browser at {location}: {reason}"
+            ) from None
 
     @property
     def _remote(self) -> bool:
@@ -175,6 +197,29 @@ class Renderer:
         self.close()
 
 
+def _connection_problem(error: Exception, timeout: float) -> str:
+    """Say why a connection failed, without the messages, which may have the URL."""
+    if isinstance(error, InvalidStatus):
+        return f"the server answered HTTP {error.response.status_code}"
+    if isinstance(error, (TimeoutError, FutureTimeoutError)):
+        return f"no answer within {timeout:g}s"
+    if isinstance(error, ConnectionRefusedError):
+        return "the connection was refused"
+    if isinstance(error, socket.gaierror):
+        return "the host wasn't found"
+    if isinstance(error, ssl.SSLError):
+        return "the TLS handshake failed"
+    return type(error).__name__
+
+
+logger = logging.getLogger("nokap")
+
+_WAIT_UNTIL = ("load", "domcontentloaded", "networkidle")
+
+# Where a remote renderer loads the HTML of an `html=` capture from. The
+# `.invalid` domain is reserved, so it can't be anyone's real site.
+REMOTE_HTML_URL = "https://nokap.invalid/"
+
 # The convenience functions share one renderer. Explicit instances own theirs.
 _renderer: Renderer | None = None
 _MAX_RETRIES = 2
@@ -217,11 +262,16 @@ def capture(
     file: str | Path | None = None,
     format: str | None = None,
     renderer: Renderer | None = None,
+    strict: bool = False,
     vwidth: int = 992,
     vheight: int = 744,
     selector: str | list[str] | None = None,
     cliprect: tuple[float, float, float, float] | None = None,
     expand: int | tuple[int, int, int, int] = 0,
+    wait_for: str | None = None,
+    wait_until: WaitUntil = "load",
+    wait_js: str | None = None,
+    timeout: float = 30,
     delay: float = 0.2,
     zoom: float = 1,
     quality: int | None = None,
@@ -258,11 +308,15 @@ def capture(
         of `file` when both are given.
     renderer
         Renderer to borrow for this capture. If None, use the shared default.
+    strict
+        Raise `CaptureProblemError` if the capture has a problem of severity
+        `"error"`, such as an uncaught script error or a blank image. Without
+        it, problems are only reported in `Capture.diagnostics` and logged.
     quality
         JPEG or WebP quality, from 0 to 100. Ignored for PNG and PDF.
     encoding
-        Character encoding of `html` for local rendering. A remote renderer uses
-        a UTF-8 data URL and requires self-contained HTML.
+        Character encoding of `html` for local rendering. A remote renderer
+        sends it as UTF-8, and relative paths in it have nothing to load from.
 
     The other options are as for `webshot()`.
 
@@ -270,6 +324,15 @@ def capture(
     -------
     Capture
         The output and its description.
+
+    Raises
+    ------
+    PageLoadTimeout
+        If the page doesn't load, or a wait condition doesn't hold, within
+        `timeout`. The message names the condition.
+    CaptureProblemError
+        With `strict=True`, if the capture has a problem of severity `"error"`.
+        No file is written.
 
     Examples
     --------
@@ -285,6 +348,13 @@ def capture(
         raise ValueError("Give exactly one of 'url' and 'html'.")
     if quality is not None and not 0 <= quality <= 100:
         raise ValueError(f"'quality' must be from 0 to 100, not {quality}.")
+    if wait_until not in _WAIT_UNTIL:
+        raise ValueError(
+            f"'wait_until' must be 'load', 'domcontentloaded' or 'networkidle', "
+            f"not {wait_until!r}."
+        )
+    if not timeout > 0:
+        raise ValueError(f"'timeout' must be a positive number, not {timeout}.")
     out_file = None if file is None else Path(file).resolve()
     fmt = resolve_format(out_file, format)
 
@@ -295,6 +365,10 @@ def capture(
         "selector": selector,
         "cliprect": cliprect,
         "expand": expand,
+        "wait_for": wait_for,
+        "wait_until": wait_until,
+        "wait_js": wait_js,
+        "timeout": timeout,
         "delay": delay,
         "zoom": zoom,
         "quality": quality,
@@ -308,31 +382,42 @@ def capture(
     if html is not None:
         page_url = None
         if remote:
-            content = base64.b64encode(html.encode("utf-8")).decode("ascii")
-            data, timing = _render(
-                f"data:text/html;charset=utf-8;base64,{content}", fmt, **options
+            # A browser elsewhere can't open a local file, so nokap serves it
+            data, timing, diagnostics = _render(
+                REMOTE_HTML_URL, None, fmt, document=html, **options
             )
         else:
             with _html_file(html, encoding) as source:
-                data, timing = _render(file_url(source), fmt, **options)
+                data, timing, diagnostics = _render(
+                    file_url(source), None, fmt, **options
+                )
     else:
         assert url is not None
         if remote:
-            if isinstance(url, Path) or not url.startswith(
-                ("http://", "https://", "data:")
-            ):
+            scheme = "" if isinstance(url, Path) else urlsplit(url).scheme.lower()
+            if scheme not in ("http", "https", "data"):
                 raise ValueError("Remote capture requires an HTTP, HTTPS, or data URL")
-            page_url = url
+            page_url = str(url)
         elif isinstance(url, Path) or not is_url(str(url)):
             page_url = file_url(url)
         else:
             page_url = str(url)
-        data, timing = _render(page_url, fmt, **options)
+        data, timing, diagnostics = _render(page_url, page_url, fmt, **options)
 
     width, height = measure(data, fmt)
     result = Capture(
-        data=data, format=fmt, width=width, height=height, url=page_url, timing=timing
+        data=data,
+        format=fmt,
+        width=width,
+        height=height,
+        url=page_url,
+        timing=timing,
+        diagnostics=diagnostics,
     )
+    for diagnostic in diagnostics:
+        logger.warning("%s", diagnostic, extra={"diagnostic": diagnostic})
+    if strict and any(d.severity == "error" for d in diagnostics):
+        raise CaptureProblemError(diagnostics, result)
     if out_file is not None:
         result = replace(result, path=result.save(out_file))
     return result
@@ -347,9 +432,10 @@ def _html_file(html: str, encoding: str) -> Generator[Path]:
         encoding=encoding,
         delete=False,
     ) as f:
-        # Ensure charset meta tag is present for proper rendering
+        # Ensure charset meta tag is present for proper rendering. It goes on
+        # the first line, so line numbers in diagnostics match the HTML's.
         if "<meta" not in html.lower() or "charset" not in html.lower():
-            html = f'<meta charset="{encoding}">\n' + html
+            html = f'<meta charset="{encoding}">' + html
         f.write(html)
         tmp_path = Path(f.name)
     try:
@@ -363,6 +449,7 @@ def _html_file(html: str, encoding: str) -> Generator[Path]:
 
 def _render(
     url: str,
+    page_url: str | None,
     fmt: CaptureFormat,
     *,
     renderer: Renderer | None,
@@ -371,6 +458,10 @@ def _render(
     selector: str | list[str] | None,
     cliprect: tuple[float, float, float, float] | None,
     expand: int | tuple[int, int, int, int],
+    wait_for: str | None,
+    wait_until: WaitUntil,
+    wait_js: str | None,
+    timeout: float,
     delay: float,
     zoom: float,
     quality: int | None,
@@ -379,8 +470,16 @@ def _render(
     margins: float | tuple[float, float, float, float],
     landscape: bool,
     print_background: bool,
-) -> tuple[bytes, dict[str, float]]:
-    """Load `url` in a new tab and capture it; return the output and timings."""
+    document: str | None = None,
+) -> tuple[bytes, dict[str, float], tuple[Diagnostic, ...]]:
+    """
+    Load `url` in a new tab and capture it; return the output, the timings and
+    the problems noticed.
+
+    `page_url` is what to call the page in messages: `url`, or None when it's
+    the HTML of an `html=` capture. With `document`, the tab gets that HTML
+    from `url` instead of fetching it.
+    """
     timing: dict[str, float] = {}
     started = time.perf_counter()
 
@@ -407,11 +506,34 @@ def _render(
     lap("launch")
 
     try:
+        check_wait_options(session, wait_for, wait_js)
         if useragent:
             session.set_user_agent(useragent)
-        session.navigate(url)
+        if page_url is None:
+            session.monitor.html_url = url
+        if document is not None:
+            session.serve_html(url, document)
+
+        # One budget for loading and every wait; `delay` comes on top
+        deadline = time.monotonic() + timeout
+        try:
+            session.navigate(url, timeout=timeout, wait_until=wait_until)
+        except PageLoadTimeout as error:
+            if page_url == url:
+                raise
+            # Name the HTML, not its temporary file
+            raise PageLoadTimeout(page_url, timeout, error.condition) from None
         lap("navigate")
 
+        wait_for_conditions(
+            session,
+            wait_for=wait_for,
+            wait_js=wait_js,
+            deadline=deadline,
+            timeout=timeout,
+            url=page_url,
+        )
+        settle(session, deadline)
         if delay > 0:
             time.sleep(delay)
         lap("wait")
@@ -445,8 +567,10 @@ def _render(
                 landscape=landscape,
                 print_background=print_background,
             )
+        if fmt != "pdf":
+            check_blank(session, data, fmt, *measure(data, fmt))
         lap("capture")
-        return data, timing
+        return data, timing, tuple(session.diagnostics)
     finally:
         session.close()
 
@@ -456,11 +580,16 @@ def webshot(
     file: str | Path = "webshot.png",
     *,
     renderer: Renderer | None = None,
+    strict: bool = False,
     vwidth: int = 992,
     vheight: int = 744,
     selector: str | list[str] | None = None,
     cliprect: tuple[float, float, float, float] | None = None,
     expand: int | tuple[int, int, int, int] = 0,
+    wait_for: str | None = None,
+    wait_until: WaitUntil = "load",
+    wait_js: str | None = None,
+    timeout: float = 30,
     delay: float = 0.2,
     zoom: float = 1,
     quality: int | None = None,
@@ -487,6 +616,12 @@ def webshot(
     renderer
         Renderer to borrow for this capture. If None, use the shared default.
         The caller owns an explicit renderer and is responsible for closing it.
+    strict
+        Raise `CaptureProblemError`, and write no file, if the capture has a
+        problem of severity `"error"` (an uncaught script error, a failed
+        request for one of the page's own resources, a blank image, or an
+        element with no size). Problems are always logged as warnings on the
+        `nokap` logger.
     vwidth
         Viewport width in pixels.
     vheight
@@ -501,8 +636,25 @@ def webshot(
     expand
         Pixels to expand around the selector bounding box.
         Single int for all sides, or (top, right, bottom, left) tuple.
+    wait_for
+        CSS selector to wait for, after the page loads, until it matches a
+        visible element.
+    wait_until
+        What counts as loaded: `"load"` (the load event, the default),
+        `"domcontentloaded"` (the HTML is parsed, before images and other
+        resources finish) or `"networkidle"` (the load event, then 500 ms
+        without network requests).
+    wait_js
+        JavaScript expression to wait for, after the page loads, until it is
+        truthy. A Promise is awaited. An expression that throws counts as
+        falsy, and is tried again.
+    timeout
+        Seconds allowed for loading and every wait together. When they run
+        out, `PageLoadTimeout` says which condition didn't hold. `delay` is
+        on top of this.
     delay
-        Seconds to wait after page load before capturing.
+        Seconds to wait before capturing, after the page has loaded, the wait
+        conditions hold, and the fonts and final frame are drawn.
     zoom
         Zoom/scale factor for raster images (PNG, JPEG, WebP). Values > 1
         produce higher resolution images. Ignored for PDF output since PDFs
@@ -524,17 +676,30 @@ def webshot(
     -------
     Path
         The absolute path to the output file.
+
+    Raises
+    ------
+    PageLoadTimeout
+        If the page doesn't load, or a wait condition doesn't hold, within
+        `timeout`.
+    CaptureProblemError
+        With `strict=True`, if the capture has a problem of severity `"error"`.
     """
     return _written(
         capture(
             url,
             file=file,
             renderer=renderer,
+            strict=strict,
             vwidth=vwidth,
             vheight=vheight,
             selector=selector,
             cliprect=cliprect,
             expand=expand,
+            wait_for=wait_for,
+            wait_until=wait_until,
+            wait_js=wait_js,
+            timeout=timeout,
             delay=delay,
             zoom=zoom,
             quality=quality,
@@ -581,14 +746,14 @@ def from_html(
         `cliprect=` is given.
     encoding
         Character encoding for a local HTML file. Remote renderers send the
-        HTML string as UTF-8 in a data URL. Use inline styles and embedded
-        images for self-contained documents; relative paths cannot resolve.
+        HTML string as UTF-8. Relative paths in it have nothing to load from
+        there, so use URLs the browser can reach or embed the resources.
     renderer
         Renderer to borrow for this capture. If None, use the shared default.
         This function does not close an explicit renderer.
     **kwargs
         Additional arguments passed to `webshot()` (e.g., zoom, expand,
-        delay, vwidth, vheight, quality).
+        wait_for, delay, strict, vwidth, vheight, quality).
 
     Returns
     -------

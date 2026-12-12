@@ -247,7 +247,12 @@ class SyncCDP:
         self._loop.run_forever()
 
     def _run_coroutine(self, coro: Any, timeout: float | None = None) -> Any:
-        """Submit a coroutine to the background loop and wait for the result."""
+        """
+        Submit a coroutine to the background loop and wait for the result.
+
+        Wait a little longer than the coroutine's own timeout so it can raise
+        its own error first.
+        """
         if self._loop is None or self._loop.is_closed():
             raise RuntimeError("Background event loop is not running")
         future = asyncio.run_coroutine_threadsafe(coro, self._loop)
@@ -275,7 +280,7 @@ class SyncCDP:
         if self._connection is None:
             raise RuntimeError("Not connected. Call connect() first.")
         return self._run_coroutine(
-            self._connection.send(method, params, session_id, timeout)
+            self._connection.send(method, params, session_id, timeout), timeout
         )
 
     def on(self, event: str, callback: Listener, session_id: str | None = None) -> None:

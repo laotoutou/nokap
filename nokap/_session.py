@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import time
+from concurrent.futures import TimeoutError as FutureTimeoutError
 from typing import Any
 
 from ._cdp import SyncCDP
@@ -9,6 +11,9 @@ from ._diagnostics import Diagnostic, PageMonitor
 from ._errors import NavigationError, PageLoadTimeout, SelectorError
 from ._pipe import SyncPipeCDP
 from ._types import ClipRect, WaitUntil
+
+# What a CDP command can raise when the reply doesn't come in time
+COMMAND_TIMEOUTS = (TimeoutError, FutureTimeoutError, asyncio.TimeoutError)
 
 
 class Session:
@@ -121,7 +126,11 @@ class Session:
         """
         deadline = time.monotonic() + timeout
         self.monitor.navigating(url)
-        result = self._send("Page.navigate", {"url": url}, timeout=timeout)
+        try:
+            # Chrome replies once the response has arrived, which can be slow
+            result = self._send("Page.navigate", {"url": url}, timeout=timeout)
+        except COMMAND_TIMEOUTS:
+            raise PageLoadTimeout(url, timeout) from None
         if "errorText" in result:
             raise NavigationError(url, result["errorText"])
         loader_id = result.get("loaderId", "")

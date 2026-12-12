@@ -1,13 +1,11 @@
 from __future__ import annotations
 
-import asyncio
 import time
-from concurrent.futures import TimeoutError as FutureTimeoutError
 from typing import Any, cast
 
 from ._diagnostics import Diagnostic
 from ._errors import CDPError, PageLoadTimeout
-from ._session import Session, _exception_text, _js_string
+from ._session import COMMAND_TIMEOUTS, Session, _exception_text, _js_string
 
 # Polls `check` (wait_js) and `selector` (wait_for) once a frame until both
 # hold or the time is up. `check` is made outside the loop, so the expression
@@ -81,9 +79,6 @@ _SETTLE_JS = """
     return {fontsReady, failed: [...new Set(failed)]};
 })(%d)
 """
-
-# What a CDP command can raise when the reply doesn't come in time
-_TIMEOUTS = (TimeoutError, FutureTimeoutError, asyncio.TimeoutError)
 
 
 def check_wait_options(
@@ -197,7 +192,7 @@ def settle(session: Session, deadline: float) -> None:
         state = session.evaluate(
             _SETTLE_JS % (remaining * 1000), await_promise=True, timeout=remaining + 5
         )
-    except (CDPError, RuntimeError, *_TIMEOUTS):
+    except (CDPError, RuntimeError, *COMMAND_TIMEOUTS):
         # The page went away or never answered; capture what's there
         return
     if not isinstance(state, dict):

@@ -37,17 +37,24 @@ def late_box(ms: int = 500) -> str:
     return LATE_BOX % (BOX, ms)
 
 
+def fetch_page(path: str) -> tuple[int, str, bytes, float]:
+    """A page that fetches `path` after it loads, and then adds the box."""
+    body = (
+        f'<body style="margin:0"><script>setTimeout(() => fetch("{path}")'
+        ".then(r => r.text()).then(t => document.body.insertAdjacentHTML("
+        f"\"beforeend\", '{BOX}')), 200);</script></body>"
+    )
+    return (200, "text/html", body.encode(), 0)
+
+
 # path -> (status, content type, body, seconds to wait before answering)
 ROUTES: dict[str, tuple[int, str, bytes, float]] = {
-    "/fetch.html": (
-        200,
-        "text/html",
-        b'<body style="margin:0"><script>setTimeout(() => fetch("/slow-text")'
-        b".then(r => r.text()).then(t => document.body.insertAdjacentHTML("
-        b'"beforeend", \'' + BOX.encode() + b"')), 200);</script></body>",
-        0,
-    ),
+    "/fetch.html": fetch_page("/slow-text"),
     "/slow-text": (200, "text/plain", b"done", 0.8),
+    "/slower-fetch.html": fetch_page("/slower-text"),
+    "/slower-text": (200, "text/plain", b"done", 2),
+    "/hang.html": fetch_page("/hang-text"),
+    "/hang-text": (200, "text/plain", b"done", 10),
     "/slow-image.html": (200, "text/html", b'<img src="/slow.png">' + BOX.encode(), 0),
     "/slow.png": (204, "image/png", b"", 3),
     "/missing.html": (
@@ -57,6 +64,7 @@ ROUTES: dict[str, tuple[int, str, bytes, float]] = {
         0,
     ),
     "/gone.html": (404, "text/html", b"<h1>Not here</h1>", 0),
+    "/slow-page.html": (200, "text/html", BOX.encode(), 3),
 }
 
 
@@ -190,9 +198,9 @@ class TestWaitUntil:
 
     def test_networkidle_timeout_names_the_open_request(self, server: str) -> None:
         with pytest.raises(nokap.PageLoadTimeout) as caught:
-            nokap.capture(f"{server}/fetch.html", wait_until="networkidle", timeout=0.6)
+            nokap.capture(f"{server}/hang.html", wait_until="networkidle", timeout=3)
         assert caught.value.condition == (
-            f"the network to be idle (1 request still open: {server}/slow-text)"
+            f"the network to be idle (1 request still open: {server}/hang-text)"
         )
 
     def test_load_waits_for_images(self, server: str) -> None:
@@ -200,6 +208,14 @@ class TestWaitUntil:
             nokap.capture(f"{server}/slow-image.html", timeout=1)
         assert caught.value.condition == "the page to load"
         assert caught.value.url == f"{server}/slow-image.html"
+
+    def test_a_slow_response(self, server: str) -> None:
+        # Chrome doesn't answer Page.navigate until the response arrives
+        start = time.monotonic()
+        with pytest.raises(nokap.PageLoadTimeout) as caught:
+            nokap.capture(f"{server}/slow-page.html", timeout=1)
+        assert time.monotonic() - start < 2.5
+        assert caught.value.condition == "the page to load"
 
     def test_domcontentloaded_doesnt(self, server: str) -> None:
         cap = nokap.capture(
@@ -211,16 +227,17 @@ class TestWaitUntil:
         assert cap.height == 30
 
     def test_one_budget_for_load_and_waits(self, server: str) -> None:
-        # The page takes most of the timeout to be idle, so the wait runs out
+        # The page is idle after about 2.7 seconds, so the wait has the rest
+        # of the 5: separate budgets would take 7.7 seconds or more
         start = time.monotonic()
         with pytest.raises(nokap.PageLoadTimeout, match="wait_for='#nope'"):
             nokap.capture(
-                f"{server}/fetch.html",
+                f"{server}/slower-fetch.html",
                 wait_until="networkidle",
                 wait_for="#nope",
-                timeout=2,
+                timeout=5,
             )
-        assert time.monotonic() - start < 3
+        assert time.monotonic() - start < 6.5
 
 
 # ---------------------------------------------------------------------------
